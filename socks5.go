@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"sync"
 
 	"golang.org/x/net/context"
 )
@@ -55,6 +56,7 @@ type Config struct {
 type Server struct {
 	config      *Config
 	authMethods map[uint8]Authenticator
+	bufPool     sync.Pool
 }
 
 // New creates a new Server and potentially returns an error
@@ -88,6 +90,11 @@ func New(conf *Config) (*Server, error) {
 	}
 
 	server.authMethods = make(map[uint8]Authenticator)
+	server.bufPool = sync.Pool{
+		New: func() interface{} {
+			return bufio.NewReaderSize(nil, 512)
+		},
+	}
 
 	for _, a := range conf.AuthMethods {
 		server.authMethods[a.GetCode()] = a
@@ -120,7 +127,13 @@ func (s *Server) Serve(l net.Listener) error {
 // ServeConn is used to serve a single connection.
 func (s *Server) ServeConn(conn net.Conn) error {
 	defer conn.Close()
-	bufConn := bufio.NewReader(conn)
+	
+	// Get a buffered reader from the pool
+	reader := s.bufPool.Get().(*bufio.Reader)
+	reader.Reset(conn)
+	defer s.bufPool.Put(reader)
+	
+	bufConn := reader
 
 	// Read the version byte
 	version := []byte{0}
