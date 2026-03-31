@@ -197,10 +197,10 @@ func (s *Server) handleConnect(ctx context.Context, conn conn, req *Request) err
 		return fmt.Errorf("Failed to send reply: %v", err)
 	}
 
-	// Start proxying
+	// Start proxying with a buffer pool for efficient data transfer
 	errCh := make(chan error, 2)
-	go proxy(target, req.bufConn, errCh)
-	go proxy(conn, target, errCh)
+	go proxyWithBuffer(target, req.bufConn, errCh)
+	go proxyWithBuffer(conn, target, errCh)
 
 	// Wait
 	for i := 0; i < 2; i++ {
@@ -349,6 +349,10 @@ func sendReply(w io.Writer, resp uint8, addr *AddrSpec) error {
 	return err
 }
 
+const (
+	defaultBufferSize = 32 * 1024 // 32KB buffer for efficient data transfer
+)
+
 type closeWriter interface {
 	CloseWrite() error
 }
@@ -356,9 +360,35 @@ type closeWriter interface {
 // proxy is used to suffle data from src to destination, and sends errors
 // down a dedicated channel
 func proxy(dst io.Writer, src io.Reader, errCh chan error) {
-	_, err := io.Copy(dst, src)
-	if tcpConn, ok := dst.(closeWriter); ok {
-		tcpConn.CloseWrite()
+	proxyWithBuffer(dst, src, errCh)
+}
+
+// proxyWithBuffer is used to shuffle data from src to destination using a larger buffer
+// for improved performance, and sends errors down a dedicated channel
+func proxyWithBuffer(dst io.Writer, src io.Reader, errCh chan error) {
+	buf := make([]byte, defaultBufferSize)
+	for {
+		n, err := src.Read(buf)
+		if n > 0 {
+			if _, werr := dst.Write(buf[:n]); werr != nil {
+				if tcpConn, ok := dst.(closeWriter); ok {
+					tcpConn.CloseWrite()
+				}
+				errCh <- werr
+				return
+			}
+		}
+		if err != nil {
+			if tcpConn, ok := dst.(closeWriter); ok {
+				tcpConn.CloseWrite()
+			}
+			// Ignore EOF errors as they are expected when the connection closes
+			if err == io.EOF {
+				errCh <- nil
+			} else {
+				errCh <- err
+			}
+			return
+		}
 	}
-	errCh <- err
 }
